@@ -361,7 +361,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Rota">
-<title>Meal Rota v2.23.0</title>
+<title>Meal Rota v2.24.0</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -957,7 +957,7 @@
 </div>
 
 <script>
-const APP_VERSION = "2.23.0";
+const APP_VERSION = "2.24.0";
 
 /* ───────────────────────── Cloud sync (v2.14.0) ─────────────────────────
    Every synced localStorage key is mirrored to Firebase RTDB at
@@ -2507,7 +2507,19 @@ function renderBankView(){
     </div>
     <div class="bank-controls" id="bankControls"></div>
     <div id="bankList"></div>
+    <div class="bank-add-card" id="bankExportCard" style="margin-top:14px;">
+      <div class="bank-filter-label" style="margin-bottom:8px;">Export</div>
+      <div class="bank-add-row" style="gap:8px; flex-wrap:wrap;">
+        <button class="bank-add-btn" id="exportCsvBtn">meals (CSV)</button>
+        <button class="bank-add-btn" id="exportJsonBtn">full backup (JSON)</button>
+        <button class="bank-add-btn" id="exportCopyBtn">copy list</button>
+      </div>
+      <div class="bank-empty" id="exportStatus" style="padding:8px 0 0; text-align:left;"></div>
+    </div>
   `;
+  document.getElementById('exportCsvBtn').onclick = exportMealsCsv;
+  document.getElementById('exportJsonBtn').onclick = exportFullBackup;
+  document.getElementById('exportCopyBtn').onclick = copyMealList;
   document.getElementById('bankAddBtn').onclick = addCustomMeal;
   document.getElementById('bankAddInput').addEventListener('keydown', e=>{
     if(e.key === 'Enter') addCustomMeal();
@@ -2519,6 +2531,75 @@ function renderBankView(){
   );
   renderBankControls();
   renderBankList();
+}
+
+/* ───────────────────────── Export ───────────────────────── */
+function exportDateStamp(){ return new Date().toISOString().slice(0,10); }
+function exportMealRows(){
+  const customNames = new Set(customMeals.map(m=> m.name));
+  return allMeals()
+    .slice()
+    .sort((a,b)=> a.name.localeCompare(b.name))
+    .map(m=>({
+      name: m.name,
+      source: customNames.has(m.name) ? 'added' : 'built-in',
+      tags: (m.tags || []).join('; '),
+      ingredients: (m.ingredients || []).join('; ')
+    }));
+}
+function setExportStatus(msg){
+  const el = document.getElementById('exportStatus');
+  if(el) el.textContent = msg;
+}
+function downloadFile(filename, text, type){
+  const blob = new Blob([text], {type});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=> URL.revokeObjectURL(url), 1000);
+}
+function csvCell(v){
+  const str = String(v == null ? '' : v);
+  return /[",\n]/.test(str) ? '"' + str.replace(/"/g,'""') + '"' : str;
+}
+function exportMealsCsv(){
+  const rows = exportMealRows();
+  const header = ['Meal','Source','Tags','Ingredients'];
+  const lines = [header].concat(rows.map(r=> [r.name, r.source, r.tags, r.ingredients]))
+    .map(cols=> cols.map(csvCell).join(','));
+  downloadFile(`mealrota-meals-${exportDateStamp()}.csv`, '﻿' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+  setExportStatus(`Exported ${rows.length} meals.`);
+}
+function exportFullBackup(){
+  const skip = new Set([SYNC_LAST_KEY, SYNC_DIRTY_KEY]);
+  const data = {};
+  for(let i = 0; i < localStorage.length; i++){
+    const key = localStorage.key(i);
+    if(!key || !key.startsWith('mealrota_') || skip.has(key)) continue;
+    const raw = localStorage.getItem(key);
+    try{ data[key] = JSON.parse(raw); }catch(e){ data[key] = raw; }
+  }
+  const backup = {
+    app: 'MealRota',
+    version: APP_VERSION,
+    exportedAt: new Date().toISOString(),
+    meals: exportMealRows(),
+    data
+  };
+  downloadFile(`mealrota-backup-${exportDateStamp()}.json`, JSON.stringify(backup, null, 2), 'application/json');
+  setExportStatus(`Backup saved: ${backup.meals.length} meals plus plan, history and shopping data.`);
+}
+async function copyMealList(){
+  const rows = exportMealRows();
+  const text = rows.map(r=> `${r.name}${r.source === 'added' ? ' (added)' : ''}${r.tags ? ' [' + r.tags + ']' : ''}`).join('\n');
+  try{
+    await navigator.clipboard.writeText(text);
+    setExportStatus(`Copied ${rows.length} meals to the clipboard.`);
+  }catch(e){
+    console.error('Copy failed', e);
+    setExportStatus('Could not copy. Try the CSV download instead.');
+  }
 }
 
 function addCustomMeal(){

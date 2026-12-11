@@ -31,6 +31,13 @@
     weeks — this is the whole point of the rebuild (no more weekly re-planning).
 
   FEATURE HISTORY / CHANGELOG
+  v2.25.0 — Claude inbox. Claude POSTs suggestions to mealrota/inbox (setDay,
+           addMeal, note); they show in a "Suggested by Claude" box above
+           every tab and nothing changes until Ben taps Accept. The app also
+           keeps a read-only summary at mealrota/share (meal bank, rota,
+           recent and planned days, plus how to send suggestions) so a Claude
+           session can read the plan first. Accepted days go into History,
+           including future dates. See the "Claude inbox" block in the script.
   v2.23.0 — 4 more Asda receipts (7, 14, 21, 28 Oct 2026) added to
            RECEIPT_ASDA_ORDERS — 36 orders in total.
   v2.22.0 — 20 Asda orders (18 Apr – 26 Sep 2026) extracted from receipt PDFs
@@ -361,7 +368,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Rota">
-<title>Meal Rota v2.24.0</title>
+<title>Meal Rota v2.25.0</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -404,6 +411,20 @@
     *{animation-duration:0.001ms !important; transition-duration:0.001ms !important;}
   }
   .display{font-family:'Patrick Hand',cursive;}
+  /* Claude inbox (v2.25.0) */
+  #claudeBox{margin:12px 14px 0; background:var(--surface); border:1px solid var(--mustard); border-radius:var(--radius); padding:12px 14px;}
+  #claudeBox[hidden]{display:none;}
+  .cb-head{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;}
+  .cb-title{font-family:'Patrick Hand',cursive; font-size:19px;}
+  .cb-link{background:none; border:none; color:var(--mustard); font-weight:700; font-size:13px; cursor:pointer; padding:4px 0;}
+  .cb-row{border-top:1px solid var(--line); padding:10px 0;}
+  .cb-row:first-of-type{border-top:none;}
+  .cb-t{font-weight:600; font-size:14px;}
+  .cb-d{font-size:13px; color:var(--paper-dim); margin-top:2px; white-space:pre-line;}
+  .cb-why{font-size:12px; color:var(--muted); margin-top:3px; font-style:italic;}
+  .cb-btns{display:flex; gap:8px; margin-top:8px;}
+  .cb-btn{border-radius:9px; padding:7px 14px; font:600 13px 'Inter',sans-serif; cursor:pointer; border:1px solid var(--mustard); background:var(--mustard); color:#fff;}
+  .cb-btn.line{background:transparent; color:var(--mustard);}
   .mono{font-family:'IBM Plex Mono',monospace;}
 
   header.top{
@@ -872,6 +893,11 @@
   </div>
 </header>
 
+<section id="claudeBox" hidden>
+  <div class="cb-head"><span class="cb-title">Suggested by Claude</span><button class="cb-link" id="claudeAll" type="button">Accept all</button></div>
+  <div id="claudeList"></div>
+</section>
+
 <main id="mainGrid" style="display:none;"></main>
 <main id="bankView" style="display:none;"></main>
 <main id="historyView"></main>
@@ -957,7 +983,7 @@
 </div>
 
 <script>
-const APP_VERSION = "2.24.0";
+const APP_VERSION = "2.25.0";
 
 /* ───────────────────────── Cloud sync (v2.14.0) ─────────────────────────
    Every synced localStorage key is mirrored to Firebase RTDB at
@@ -1018,7 +1044,7 @@ function syncPush(key, val){
     .then(()=>{
       if(localStorage.getItem(key) === val) syncSetDirty(syncDirty().filter(k=> k !== key));
       try{ localStorage.setItem(SYNC_LAST_KEY, String(Date.now())); }catch(e){}
-      syncLastError = ""; syncRenderStatus();
+      syncLastError = ""; syncRenderStatus(); shareSoon();
     })
     .catch(err=>{ syncLastError = String(err && err.message || err); syncRenderStatus(); });
 }
@@ -1057,6 +1083,7 @@ function syncOnRemote(remote){
     try{ localStorage.setItem(SYNC_LAST_KEY, String(Date.now())); }catch(e){}
     syncDailyBackup();
     if(changed.length) location.reload();
+    shareSoon();
     syncRenderStatus();
     return;
   }
@@ -1093,6 +1120,7 @@ async function syncStart(){
   fbFns.onValue(fbFns.ref(fbDb, FB_DATA),
     snap=> syncOnRemote(snap.val() || {}),
     err=>{ syncLastError = String(err && err.message || err); syncRenderStatus(); });
+  inboxListen();
 }
 window.addEventListener("online", ()=> syncStart());
 
@@ -3374,6 +3402,167 @@ document.getElementById('orderSave').onclick = ()=>{
   closeOrderSheet();
   setTimeout(renderOrdersView, 0);
 };
+
+
+/* ───────────────────────── Claude inbox (v2.25.0) ─────────────────────────
+   mealrota/inbox/<push id>  Claude POSTs one suggested change per entry
+                             (plain REST, no sign-in, same open rules as the
+                             rest of mealrota/). Nothing changes until Ben taps
+                             Accept; then it's applied here and saved through
+                             lsSet like any other edit, and the entry is deleted.
+   mealrota/share            read-only summary the app rewrites after each save,
+                             so Claude can read the plan and learn how to suggest. */
+const FB_INBOX = "mealrota/inbox";
+const FB_SHARE = "mealrota/share";
+const INBOX_URL = FB_CONFIG.databaseURL + "/" + FB_INBOX + ".json";
+const SHARE_URL = FB_CONFIG.databaseURL + "/" + FB_SHARE + ".json";
+const HOW_TO_SUGGEST = {
+  send: "HTTP POST one JSON object per change to the inbox URL (no sign-in). Ben accepts or rejects each one in the app; nothing changes until he does.",
+  fields: "op (required), why (optional short reason Ben sees), plus that op's fields. Flat values only: text, numbers, true/false. Text under 500 characters.",
+  ops: {
+    setDay: "date (YYYY-MM-DD), then any of lunch, teaAdults, teaKids, or tea (sets both teas). Text is a meal name from the bank or free text such as \"Karen's\" or \"Out\". An empty string clears that slot. Saved into History for that date, so future days work as the plan.",
+    addMeal: "name, tags (semicolon list, e.g. \"tea; chicken; everyone; quick\"), ingredients (semicolon list, optional). Adds a meal to the bank.",
+    note: "text: a note or question for Ben with no change attached."
+  }
+};
+let inbox = [], inboxUnsub = null, shareTimer = null, lastShared = "";
+
+const sv = v => v == null ? "" : String(v).slice(0, 500).trim();
+const has = (r, k) => r[k] !== undefined && r[k] !== null;
+const okDate = v => /^\d{4}-\d{2}-\d{2}$/.test(sv(v)) && !isNaN(new Date(sv(v) + "T00:00:00"));
+const splitList = v => sv(v).split(/[;,\n]/).map(x=>x.trim()).filter(Boolean).slice(0, 40);
+const SLOT_LABEL = {lunch:"Lunch", teaAdults:"Adults tea", teaKids:"Kids tea"};
+function daySlots(r){
+  const out = {};
+  ["lunch", "teaAdults", "teaKids"].forEach(k=>{
+    if(has(r, k)) out[k] = sv(r[k]);
+    else if(k !== "lunch" && has(r, "tea")) out[k] = sv(r.tea);
+  });
+  return out;
+}
+function inboxDayLabel(ds){
+  return new Date(ds + "T00:00:00").toLocaleDateString("en-GB", {weekday:"short", day:"numeric", month:"short"});
+}
+const mealExists = n => allMeals().some(m=> m.name.toLowerCase() === sv(n).toLowerCase());
+
+const OPS = {
+  setDay: {
+    ok: r=> okDate(r.date) && Object.keys(daySlots(r)).length > 0,
+    say: r=>{
+      const cur = history[sv(r.date)] || {}, slots = daySlots(r);
+      const lines = Object.keys(slots).filter(k=> slots[k] || cur[k]).map(k=>{
+        const was = cur[k] && cur[k] !== slots[k] ? `  (was ${cur[k]})` : "";
+        return `${SLOT_LABEL[k]}: ${slots[k] || "— clear —"}${was}`;
+      });
+      return [okDate(r.date) ? inboxDayLabel(sv(r.date)) : "Day: " + sv(r.date), lines.join("\n")];
+    },
+    run: r=>{
+      const d = sv(r.date);
+      const e = Object.assign({lunch:"", teaAdults:"", teaKids:""}, history[d] || {}, daySlots(r));
+      if(!e.lunch && !e.teaAdults && !e.teaKids) delete history[d]; else history[d] = e;
+      return "history";
+    }
+  },
+  addMeal: {
+    ok: r=> !!sv(r.name) && !mealExists(r.name),
+    say: r=> [`New meal: ${sv(r.name)}`, [splitList(r.tags).join(", "), splitList(r.ingredients).join(", ")].filter(Boolean).join("\n")],
+    run: r=>{
+      customMeals.push({name: sv(r.name), tags: splitList(r.tags).map(t=>t.toLowerCase()), ingredients: splitList(r.ingredients)});
+      return "meals";
+    }
+  },
+  note: { ok: r=> !!sv(r.text), say: r=> ["Note from Claude", sv(r.text)], run: ()=> null }
+};
+const inboxOk = r=>{ const o = OPS[r.op]; try{ return !!(o && o.ok(r)); }catch(e){ return false; } };
+
+function inboxListen(){
+  if(inboxUnsub || !fbDb) return;
+  inboxUnsub = fbFns.onValue(fbFns.ref(fbDb, FB_INBOX), snap=>{
+    const v = snap.val() || {};
+    inbox = Object.keys(v).sort().map(id=> Object.assign({}, v[id], {id})).filter(r=> r && typeof r.op === "string");
+    setTimeout(renderInbox, 0);
+  }, err=>{ syncLastError = "Claude inbox: " + String(err && err.message || err); syncRenderStatus(); });
+}
+function inboxDrop(ids){
+  if(!fbDb || !ids.length) return Promise.resolve();
+  const up = {}; ids.forEach(id=> up[id] = null);
+  return fbFns.update(fbFns.ref(fbDb, FB_INBOX), up)
+    .catch(err=>{ syncLastError = "Claude inbox: " + String(err && err.message || err); syncRenderStatus(); });
+}
+function inboxApply(list){
+  const touched = new Set();
+  list.forEach(r=>{ if(inboxOk(r)){ const t = OPS[r.op].run(r); if(t) touched.add(t); } });
+  if(touched.has("history")) saveHistory(history);
+  if(touched.has("meals")) saveCustomMeals(customMeals);
+  if(touched.size) setTimeout(()=> setView(currentView), 0);
+}
+function inboxAccept(id){
+  const r = inbox.find(x=> x.id === id); if(!r) return;
+  if(inboxOk(r)) inboxApply([r]);
+  inboxDrop([id]);
+}
+function inboxAcceptAll(){
+  const list = inbox.slice(); if(!list.length) return;
+  const bad = list.filter(r=> !inboxOk(r)).length;
+  if(!confirm(`Accept ${list.length - bad} suggestion${list.length - bad === 1 ? "" : "s"}?` + (bad ? ` ${bad} that no longer fit will be dismissed.` : ""))) return;
+  inboxApply(list); inboxDrop(list.map(r=> r.id));
+}
+function renderInbox(){
+  const box = document.getElementById("claudeBox"); if(!box) return;
+  box.hidden = !inbox.length; if(box.hidden) return;
+  document.getElementById("claudeAll").hidden = inbox.length < 2;
+  const list = document.getElementById("claudeList");
+  list.innerHTML = inbox.map(r=>{
+    const o = OPS[r.op], ok = inboxOk(r);
+    let t = "Unknown suggestion", d = sv(r.op);
+    if(o){ try{ [t, d] = o.say(r); }catch(e){} }
+    const id = escapeHtml(String(r.id));
+    return `<div class="cb-row">
+      <div class="cb-t">${escapeHtml(t)}</div>
+      ${d ? `<div class="cb-d">${escapeHtml(d)}</div>` : ""}
+      ${r.why ? `<div class="cb-why">${escapeHtml(sv(r.why))}</div>` : ""}
+      ${ok ? "" : `<div class="cb-why">This no longer fits (already done, or something's missing).</div>`}
+      <div class="cb-btns">
+        ${ok ? `<button class="cb-btn" data-act="ok" data-id="${id}">${r.op === "note" ? "Got it" : "Accept"}</button>` : ""}
+        ${r.op === "note" && ok ? "" : `<button class="cb-btn line" data-act="no" data-id="${id}">${ok ? "Reject" : "Dismiss"}</button>`}
+      </div></div>`;
+  }).join("");
+  list.querySelectorAll(".cb-btn").forEach(b=>{
+    b.onclick = ()=>{ const id = b.dataset.id, act = b.dataset.act; setTimeout(()=> act === "ok" ? inboxAccept(id) : inboxDrop([id]), 0); };
+  });
+}
+document.getElementById("claudeAll").onclick = ()=> setTimeout(inboxAcceptAll, 0);
+
+function shareSnapshot(){
+  const today = todayStr(), from = new Date(); from.setDate(from.getDate() - 28);
+  const fromStr = localDateStr(from);
+  const days = {};
+  Object.keys(history).sort().forEach(d=>{ if(d >= fromStr) days[d] = history[d]; });
+  const rota = {};
+  WEEK_KEYS.forEach(wk=>{
+    rota[wk] = {};
+    DAYS.forEach(d=>{
+      const x = template[wk] && template[wk][d.key]; if(!x) return;
+      rota[wk][d.key] = {lunch: x.lunch.family || "", tea: x.tea.family || "", teaAdults: x.adultsOpen ? (x.tea.adults || "") : ""};
+    });
+  });
+  return {
+    about: "Ben's family meal rota, read-only copy. days = History: what was eaten, and planned meals for future dates (teaAdults/teaKids when adults and kids eat differently). rota = the 4-week template that repeats A→B→C→D. To change anything, send suggestions to the inbox.",
+    inbox: INBOX_URL, howToSuggest: HOW_TO_SUGGEST,
+    today, thisWeek: WEEK_KEYS[currentWeekIndex()], weekStartedMonday: localDateStr(getAnchorMonday()) + " was the Monday of week A",
+    days, rota,
+    meals: allMeals().map(m=> m.name + " (" + (m.tags || []).join(", ") + ")")
+  };
+}
+function shareSoon(){ clearTimeout(shareTimer); shareTimer = setTimeout(shareWrite, 2000); }
+function shareWrite(){
+  if(!syncReady || !fbDb) return;
+  let snap; try{ snap = JSON.stringify(shareSnapshot()); }catch(e){ return; }
+  if(snap === lastShared) return;
+  fbFns.set(fbFns.ref(fbDb, FB_SHARE), Object.assign(JSON.parse(snap), {updated: new Date().toISOString()}))
+    .then(()=>{ lastShared = snap; })
+    .catch(err=>{ syncLastError = "Claude summary: " + String(err && err.message || err); syncRenderStatus(); });
+}
 
 /* ───────────────────────── View switcher ───────────────────────── */
 let currentView = 'history';

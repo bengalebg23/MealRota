@@ -31,6 +31,17 @@
     weeks — this is the whole point of the rebuild (no more weekly re-planning).
 
   FEATURE HISTORY / CHANGELOG
+  v2.27.0 — Rolling week plan replaces the A–D rota on screen (the template
+           is still stored, just not shown). "Week plan" tab is labelled by
+           ISO week number and stored per date in mealrota_plan_v1. From
+           today to the end of next week, empty slots are pre-filled by a
+           predictor trained on History: a softmax-regression ranking model
+           (see "Meal predictor") plus per-weekday counts of whether lunch
+           is logged and whether the kids eat the same, different or nothing
+           at home. ✦ marks its picks; Re-suggest redraws them; picking a
+           meal yourself locks it. The meal picker shows the top suggestions
+           for that slot. History prefill, the Shopping tab's week ticks and
+           the Claude inbox (future setDay) now use the week plan.
   v2.26.0 — Shopping tab: "Any meal" search at the top. Search the whole meal
            bank and add meals straight to the list without using the A–D
            rota. Stored (synced) in mealrota_shopping_extra_v1 as a list of
@@ -373,7 +384,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Rota">
-<title>Meal Rota v2.26.0</title>
+<title>Meal Rota v2.27.0</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -531,6 +542,23 @@
   .meal-pill.family{border-left:3px solid var(--mustard);}
   .meal-pill.adults{border-left:3px solid var(--rose);}
 
+  /* week plan (v2.27.0) */
+  .dial-row{display:none !important;}
+  .plan-nav{display:flex; align-items:center; gap:8px; margin:4px 2px 6px;}
+  .plan-arrow{flex:none; width:38px; height:38px; border-radius:50%; border:1px solid var(--line); background:var(--surface); color:var(--paper); font-size:22px; line-height:1; cursor:pointer;}
+  .plan-wk{flex:1; text-align:center;}
+  .plan-wk-n{font-size:24px; line-height:1;}
+  .plan-wk-d{font-size:10.5px; color:var(--muted); letter-spacing:.04em; margin-top:2px;}
+  .plan-tools{display:flex; flex-wrap:wrap; gap:6px; justify-content:center; margin:0 0 6px;}
+  .plan-tools .bank-chip{border:none; font-family:inherit;}
+  .plan-hint{font-size:11.5px; color:var(--muted); text-align:center; margin:0 0 8px;}
+  .plan-date{font-size:10px; color:var(--muted); font-family:'IBM Plex Mono',monospace; margin-left:4px;}
+  .plan-today{border-color:var(--today); box-shadow:0 0 0 1px var(--today);}
+  .plan-past{opacity:.6;}
+  .meal-pill.auto{border-style:dashed; background:var(--surface);}
+  .plan-who{font-family:'IBM Plex Mono',monospace; font-size:9px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin-right:6px; flex:none;}
+  .sheet-suggest-label{font-family:'IBM Plex Mono',monospace; font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:var(--mustard); margin:4px 4px 4px;}
+  .meal-row.suggested{background:var(--surface-2);}
   .section-label{
     font-family:'IBM Plex Mono',monospace; font-size:11px; letter-spacing:.14em; text-transform:uppercase;
     color:var(--muted); margin:12px 4px 6px;
@@ -899,7 +927,7 @@
     <div class="weeks-tabs" id="weekTabs"></div>
   </div>
   <div class="view-switch" id="viewSwitch">
-    <button class="view-btn" data-view="rota">Planned meals</button>
+    <button class="view-btn" data-view="rota">Week plan</button>
     <button class="view-btn" data-view="bank">Meal bank</button>
     <button class="view-btn active" data-view="history">History</button>
     <button class="view-btn" data-view="shopping">Shopping</button>
@@ -918,7 +946,7 @@
 <main id="shoppingView" style="display:none;"></main>
 <main id="ordersView" style="display:none;"></main>
 
-<p class="footer-note">tap a meal to change it · rota repeats A → B → C → D → A<br>synced to the cloud · tap ☁ Synced for backups</p>
+<p class="footer-note">✦ suggested from your history · tap a meal to change it<br>synced to the cloud · tap ☁ Synced for backups</p>
 
 <div class="sheet-backdrop" id="sheetBackdrop">
   <div class="sheet">
@@ -997,7 +1025,7 @@
 </div>
 
 <script>
-const APP_VERSION = "2.26.0";
+const APP_VERSION = "2.27.0";
 
 /* ───────────────────────── Cloud sync (v2.14.0) ─────────────────────────
    Every synced localStorage key is mirrored to Firebase RTDB at
@@ -1026,7 +1054,8 @@ const SYNC_KEYS = [
   "mealrota_ingredient_overrides_v1", "mealrota_history_v1",
   "mealrota_bank_prompt_skip_v1", "mealrota_shopping_checked_v1",
   "mealrota_shopping_pick_v1", "mealrota_regulars_v1",
-  "mealrota_asda_orders_v1", "mealrota_asda_hidden_v1", "mealrota_shopping_extra_v1"
+  "mealrota_asda_orders_v1", "mealrota_asda_hidden_v1", "mealrota_shopping_extra_v1",
+  "mealrota_plan_v1", "mealrota_shopping_plan_pick_v1"
 ];
 const SYNC_LAST_KEY = "mealrota_sync_last_v1";   // set once this phone has synced at least once
 const SYNC_DIRTY_KEY = "mealrota_sync_dirty_v1"; // keys saved here but not yet confirmed in the cloud
@@ -1097,6 +1126,7 @@ function syncOnRemote(remote){
     try{ localStorage.setItem(SYNC_LAST_KEY, String(Date.now())); }catch(e){}
     syncDailyBackup();
     if(changed.length) location.reload();
+    else setTimeout(()=>{ if(planAutoFill() && currentView === 'rota') renderPlanView(); else if(currentView === 'rota') renderPlanView(); }, 300);
     shareSoon();
     syncRenderStatus();
     return;
@@ -2083,17 +2113,14 @@ function useFreeTextMeal(){
   if(!sheetTarget) return;
   const val = document.getElementById('sheetFreeText').value.trim();
   if(!val) return;
-  const {week, day, slot, who} = sheetTarget;
-  template[week][day][slot][who] = val;
-  saveTemplate(template);
+  const {slot, who} = sheetTarget;
   const saveToBank = document.getElementById('sheetSaveToBank').checked;
   if(saveToBank && !allMeals().some(m=> m.name.toLowerCase() === val.toLowerCase())){
     const tags = [slot, who==='adults' ? 'adults' : 'everyone'];
     customMeals.push({name: val, tags});
     saveCustomMeals(customMeals);
   }
-  closeSheet();
-  renderAll();
+  sheetAssign(val);
 }
 document.getElementById('sheetFreeTextBtn').onclick = useFreeTextMeal;
 document.getElementById('sheetFreeText').addEventListener('keydown', e=>{
@@ -2103,21 +2130,11 @@ wireAutocomplete(
   document.getElementById('sheetFreeText'),
   document.getElementById('sheetFreeTextSuggestions'),
   (name)=>{
-    if(!sheetTarget) return;
-    const {week, day, slot, who} = sheetTarget;
-    template[week][day][slot][who] = name;
-    saveTemplate(template);
-    closeSheet();
-    renderAll();
+    sheetAssign(name);
   }
 );
 document.getElementById('clearRow').onclick = ()=>{
-  if(!sheetTarget) return;
-  const {week, day, slot, who} = sheetTarget;
-  template[week][day][slot][who] = null;
-  saveTemplate(template);
-  closeSheet();
-  renderAll();
+  sheetAssign(sheetTarget && sheetTarget.plan ? "" : null);
 };
 
 function renderChips(){
@@ -2137,20 +2154,32 @@ function renderMealList(){
   const when = sheetTarget.slot; // 'lunch' or 'tea'
   let meals = allMeals().filter(m=> m.tags.includes(when));
   if(sheetFilter) meals = meals.filter(m=> m.tags.includes(sheetFilter));
+  // week plan: the predictor's best few for this slot first
+  if(sheetTarget.plan && !sheetFilter){
+    const sug = planSuggest(sheetTarget.date, sheetTarget.field);
+    if(sug.length){
+      const lab = document.createElement('div'); lab.className = 'sheet-suggest-label'; lab.textContent = '✦ Suggested';
+      list.appendChild(lab);
+      sug.forEach(name=>{
+        const m = allMeals().find(x=> x.name === name) || {name, tags:[]};
+        const row = document.createElement('div');
+        row.className = 'meal-row suggested';
+        row.innerHTML = `<span class="meal-row-name">${escapeHtml(m.name)}</span><span class="meal-row-tags mono">${m.tags.filter(t=>t!=='lunch'&&t!=='tea').join(' · ')}</span>`;
+        row.onclick = ()=> sheetAssign(m.name);
+        list.appendChild(row);
+      });
+      const lab2 = document.createElement('div'); lab2.className = 'sheet-suggest-label'; lab2.style.color = 'var(--muted)'; lab2.textContent = 'All meals';
+      list.appendChild(lab2);
+    }
+  }
   meals.forEach(m=>{
     const row = document.createElement('div');
     row.className = 'meal-row';
     row.innerHTML = `<span class="meal-row-name">${escapeHtml(m.name)}</span><span class="meal-row-tags mono">${m.tags.filter(t=>t!=='lunch'&&t!=='tea').join(' · ')}</span>`;
-    row.onclick = ()=>{
-      const {week, day, slot, who} = sheetTarget;
-      template[week][day][slot][who] = m.name;
-      saveTemplate(template);
-      closeSheet();
-      renderAll();
-    };
+    row.onclick = ()=> sheetAssign(m.name);
     list.appendChild(row);
   });
-  if(meals.length===0){
+  if(meals.length===0 && !list.children.length){
     list.innerHTML = `<div style="padding:20px 4px; color:var(--muted); font-size:13px;">No meals tagged for this yet — add one in the meal bank.</div>`;
   }
 }
@@ -2794,11 +2823,10 @@ function renderHistoryView(){
   };
   document.getElementById('histPrefill').onclick = ()=>{
     const d = document.getElementById('histDate').value;
-    const {weekKey, dayKey} = weekAndDayForDate(d);
-    const day = template[weekKey][dayKey];
-    document.getElementById('histLunch').value = day.lunch.adults || day.lunch.family || '';
-    document.getElementById('histTeaAdults').value = day.tea.adults || day.tea.family || '';
-    document.getElementById('histTeaKids').value = day.tea.family || '';
+    const p = plan[d] || {};
+    document.getElementById('histLunch').value = p.lunch || '';
+    document.getElementById('histTeaAdults').value = p.teaAdults || '';
+    document.getElementById('histTeaKids').value = p.teaKids || '';
   };
   document.getElementById('histSave').onclick = ()=>{
     const d = document.getElementById('histDate').value;
@@ -3002,9 +3030,7 @@ function pickedSlots(wk){
 function buildShoppingList(){
   const mealNames = new Set();
   let mealSlots = 0;
-  WEEK_KEYS.forEach(wk=>{
-    pickedSlots(wk).forEach(slot=>{ mealNames.add(slot.name); mealSlots++; });
-  });
+  planPickedSlots().forEach(slot=>{ mealNames.add(slot.name); mealSlots++; });
   shoppingExtra.forEach(name=>{ mealNames.add(name); mealSlots++; });
 
   const ingredientMap = new Map(); // lowercase -> original-case display text
@@ -3026,16 +3052,39 @@ function buildShoppingList(){
   return { items, missingIngredients, unmatchedMeals, mealSlots };
 }
 
+// v2.27.0: ticks come from the week plan, stored as "date|field" ids.
+const SHOPPING_PLAN_PICK_KEY = "mealrota_shopping_plan_pick_v1";
+function loadPlanPick(){ try{ const a = JSON.parse(localStorage.getItem(SHOPPING_PLAN_PICK_KEY)); if(Array.isArray(a)) return a; }catch(e){} return []; }
+function savePlanPick(){ try{ lsSet(SHOPPING_PLAN_PICK_KEY, JSON.stringify(shoppingPlanPick)); }catch(e){} }
+let shoppingPlanPick = loadPlanPick();
+let shopMonday = null;
+// Every meal in a plan week, in day order: [{id, date, label, name}]
+function planSlots(mon){
+  const out = [];
+  weekDates(mon).forEach(d=>{
+    const day = planDay(d), short = new Date(d + "T00:00:00").toLocaleDateString("en-GB", {weekday:"short"});
+    if(day.lunch) out.push({id: d + "|lunch", date: d, label: short + " lunch", name: day.lunch});
+    if(day.split){
+      if(day.teaAdults) out.push({id: d + "|teaAdults", date: d, label: short + " tea · A", name: day.teaAdults});
+      if(day.teaKids) out.push({id: d + "|teaKids", date: d, label: short + " tea · K", name: day.teaKids});
+    } else if(day.teaAdults || day.teaKids) out.push({id: d + "|tea", date: d, label: short + " tea", name: day.teaAdults || day.teaKids});
+  });
+  return out;
+}
+function planPickedSlots(){
+  const pick = new Set(shoppingPlanPick), mons = new Set(shoppingPlanPick.map(id=> mondayOf(id.split("|")[0])));
+  const out = []; mons.forEach(m=> planSlots(m).forEach(sl=>{ if(pick.has(sl.id)) out.push(sl); }));
+  return out;
+}
+
 function renderShoppingView(){
-  if(!shoppingPick) shoppingPick = loadShoppingPick();
+  if(!shopMonday) shopMonday = mondayOf(todayStr());
   const view = document.getElementById('shoppingView');
   const { items, missingIngredients, unmatchedMeals, mealSlots } = buildShoppingList();
-  const thisWeek = WEEK_KEYS[currentWeekIndex()];
-  const todayIdx = (new Date().getDay() + 6) % 7; // Mon=0 .. Sun=6
-  const wk = shoppingViewWeek;
-  const slots = plannedSlots(wk);
-  const pick = new Set(shoppingPick[wk] || []);
-  const pickedWeeks = WEEK_KEYS.filter(w=> pickedSlots(w).length);
+  const thisMon = mondayOf(todayStr());
+  const slots = planSlots(shopMonday);
+  const pick = new Set(shoppingPlanPick);
+  const pickedWeeks = [...new Set(planPickedSlots().map(sl=> isoWeek(sl.date)))].sort((a,b)=> a-b);
 
   view.innerHTML = `
     <div class="shop-any">
@@ -3045,11 +3094,11 @@ function renderShoppingView(){
       <div id="shopExtras"></div>
     </div>
     <div class="shopping-controls">
-      <div class="bank-filter-label">Or tick meals from any rota week</div>
+      <div class="bank-filter-label">Or tick meals from the week plan</div>
       <div class="bank-chip-row" id="shoppingWeekChips"></div>
     </div>
     <div id="shoppingMeals"></div>
-    <div class="section-label">${items.length} item${items.length===1?'':'s'} · ${mealSlots} meal${mealSlots===1?'':'s'}${pickedWeeks.length ? ` · week${pickedWeeks.length===1?'':'s'} ${pickedWeeks.join(' + ')}` : ''}${shoppingExtra.length ? ` · ${shoppingExtra.length} added` : ''}</div>
+    <div class="section-label">${items.length} item${items.length===1?'':'s'} · ${mealSlots} meal${mealSlots===1?'':'s'}${pickedWeeks.length ? ` · wk ${pickedWeeks.join(' + ')}` : ''}${shoppingExtra.length ? ` · ${shoppingExtra.length} added` : ''}</div>
     <div id="shoppingItems"></div>
     ${(missingIngredients.length || unmatchedMeals.length) ? `
       <div class="section-label">Needs attention</div>
@@ -3068,29 +3117,31 @@ function renderShoppingView(){
   renderShopAny();
 
   const weekChips = document.getElementById('shoppingWeekChips');
-  WEEK_KEYS.forEach(w=>{
-    const n = pickedSlots(w).length;
+  [0, 1, 2].forEach(i=>{
+    const mon = predDateAdd(thisMon, 7 * i);
+    const n = planSlots(mon).filter(sl=> pick.has(sl.id)).length;
     const chip = document.createElement('div');
-    chip.className = 'bank-chip' + (w===wk ? ' active':'');
-    chip.textContent = `Week ${w}${w===thisWeek ? ' ·now' : ''}${n ? ` (${n})` : ''}`;
-    chip.onclick = ()=>{ shoppingViewWeek = w; setTimeout(renderShoppingView, 0); };
+    chip.className = 'bank-chip' + (mon===shopMonday ? ' active':'');
+    chip.textContent = `Wk ${isoWeek(mon)}${i===0 ? ' ·now' : ''}${n ? ` (${n})` : ''}`;
+    chip.onclick = ()=>{ shopMonday = mon; setTimeout(renderShoppingView, 0); };
     weekChips.appendChild(chip);
   });
 
-  const setPick = (arr)=>{
-    if(arr.length) shoppingPick[wk] = arr; else delete shoppingPick[wk];
-    saveShoppingPick();
+  const weekIds = new Set(slots.map(sl=> sl.id));
+  const setWeek = (ids)=>{
+    shoppingPlanPick = shoppingPlanPick.filter(id=> !weekIds.has(id) && mondayOf(id.split("|")[0]) >= predDateAdd(thisMon, -7)).concat(ids);
+    savePlanPick();
     setTimeout(renderShoppingView, 0);
   };
   const mealsWrap = document.getElementById('shoppingMeals');
   const head = document.createElement('div');
   head.className = 'shopping-week-head';
-  head.innerHTML = `<span class="shopping-week-name">Week ${wk}</span>`;
+  head.innerHTML = `<span class="shopping-week-name">Wk ${isoWeek(shopMonday)} · ${weekLabel(shopMonday)}</span>`;
   const quick = [];
   if(slots.length){
-    quick.push(["All", ()=> setPick(slots.map(sl=> sl.id))]);
-    quick.push(["None", ()=> setPick([])]);
-    if(wk===thisWeek) quick.push(["Today on", ()=> setPick(slots.filter(sl=> sl.dayIdx >= todayIdx).map(sl=> sl.id))]);
+    quick.push(["All", ()=> setWeek(slots.map(sl=> sl.id))]);
+    quick.push(["None", ()=> setWeek([])]);
+    if(shopMonday===thisMon) quick.push(["Today on", ()=> setWeek(slots.filter(sl=> sl.date >= todayStr()).map(sl=> sl.id))]);
   }
   quick.forEach(([label, fn])=>{
     const chip = document.createElement('div');
@@ -3103,18 +3154,17 @@ function renderShoppingView(){
   if(!slots.length){
     const empty = document.createElement('div');
     empty.className = 'bank-empty';
-    empty.textContent = 'No meals planned for this week yet.';
+    empty.textContent = 'Nothing planned for this week yet.';
     mealsWrap.appendChild(empty);
   }
   slots.forEach(sl=>{
     const on = pick.has(sl.id);
     const mrow = document.createElement('label');
     mrow.className = 'shopping-item shopping-meal' + (on ? ' on' : '');
-    mrow.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}><span class="shopping-meal-when">${sl.dayShort} ${sl.meal}${sl.who==='adults' ? ' · A' : ''}</span><span class="shopping-item-label">${escapeHtml(sl.name)}</span>`;
+    mrow.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}><span class="shopping-meal-when">${escapeHtml(sl.label)}</span><span class="shopping-item-label">${escapeHtml(sl.name)}</span>`;
     mrow.querySelector('input').onchange = (e)=>{
-      const next = new Set(shoppingPick[wk] || []);
-      if(e.target.checked) next.add(sl.id); else next.delete(sl.id);
-      setPick([...next]);
+      const cur = slots.map(x=> x.id).filter(id=> id === sl.id ? e.target.checked : pick.has(id));
+      setWeek(cur);
     };
     mealsWrap.appendChild(mrow);
   });
@@ -3122,9 +3172,8 @@ function renderShoppingView(){
   const untickBtn = document.getElementById('shoppingUntickBtn');
   if(untickBtn){
     untickBtn.onclick = ()=>{
-      if(!confirm('Untick every meal in every week, and remove the meals you added?')) return;
-      shoppingPick = {};
-      saveShoppingPick();
+      if(!confirm('Untick every meal, and remove the meals you added?')) return;
+      shoppingPlanPick = []; savePlanPick();
       if(shoppingExtra.length){ shoppingExtra = []; saveShoppingExtra(); }
       setTimeout(renderShoppingView, 0);
     };
@@ -3133,7 +3182,7 @@ function renderShoppingView(){
   const itemsWrap = document.getElementById('shoppingItems');
   if(items.length===0){
     itemsWrap.innerHTML = mealSlots===0
-      ? `<div class="bank-empty">No meals ticked yet — tick meals above, switching weeks as you go.</div>`
+      ? `<div class="bank-empty">No meals ticked yet — search above or tick meals from the week plan.</div>`
       : `<div class="bank-empty">The ticked meals don't have ingredients recorded yet.</div>`;
   } else {
     items.forEach(item=>{
@@ -3505,7 +3554,7 @@ const HOW_TO_SUGGEST = {
   send: "HTTP POST one JSON object per change to the inbox URL (no sign-in). Ben accepts or rejects each one in the app; nothing changes until he does.",
   fields: "op (required), why (optional short reason Ben sees), plus that op's fields. Flat values only: text, numbers, true/false. Text under 500 characters.",
   ops: {
-    setDay: "date (YYYY-MM-DD), then any of lunch, teaAdults, teaKids, or tea (sets both teas). Text is a meal name from the bank or free text such as \"Karen's\" or \"Out\". An empty string clears that slot. Saved into History for that date, so future days work as the plan.",
+    setDay: "date (YYYY-MM-DD), then any of lunch, teaAdults, teaKids, or tea (sets both teas). Text is a meal name from the bank or free text such as \"Karen's\" or \"Out\". An empty string clears that slot. Today or later goes into the week plan; earlier dates go into History.",
     addMeal: "name, tags (semicolon list, e.g. \"tea; chicken; everyone; quick\"), ingredients (semicolon list, optional). Adds a meal to the bank.",
     note: "text: a note or question for Ben with no change attached."
   }
@@ -3534,7 +3583,7 @@ const OPS = {
   setDay: {
     ok: r=> okDate(r.date) && Object.keys(daySlots(r)).length > 0,
     say: r=>{
-      const cur = history[sv(r.date)] || {}, slots = daySlots(r);
+      const cur = sv(r.date) >= todayStr() ? planDay(sv(r.date)) : (history[sv(r.date)] || {}), slots = daySlots(r);
       const lines = Object.keys(slots).filter(k=> slots[k] || cur[k]).map(k=>{
         const was = cur[k] && cur[k] !== slots[k] ? `  (was ${cur[k]})` : "";
         return `${SLOT_LABEL[k]}: ${slots[k] || "— clear —"}${was}`;
@@ -3543,6 +3592,12 @@ const OPS = {
     },
     run: r=>{
       const d = sv(r.date);
+      if(d >= todayStr()){
+        const slots = daySlots(r);
+        Object.keys(slots).forEach(f=> planSet(d, f, slots[f]));
+        const p = plan[d]; if(p.teaAdults !== undefined && p.teaKids !== undefined) p.split = (p.teaAdults || "").toLowerCase() !== (p.teaKids || "").toLowerCase();
+        return "plan";
+      }
       const e = Object.assign({lunch:"", teaAdults:"", teaKids:""}, history[d] || {}, daySlots(r));
       if(!e.lunch && !e.teaAdults && !e.teaKids) delete history[d]; else history[d] = e;
       return "history";
@@ -3579,6 +3634,7 @@ function inboxApply(list){
   list.forEach(r=>{ if(inboxOk(r)){ const t = OPS[r.op].run(r); if(t) touched.add(t); } });
   if(touched.has("history")) saveHistory(history);
   if(touched.has("meals")) saveCustomMeals(customMeals);
+  if(touched.has("plan")) savePlan();
   if(touched.size) setTimeout(()=> setView(currentView), 0);
 }
 function inboxAccept(id){
@@ -3623,19 +3679,17 @@ function shareSnapshot(){
   const fromStr = localDateStr(from);
   const days = {};
   Object.keys(history).sort().forEach(d=>{ if(d >= fromStr) days[d] = history[d]; });
-  const rota = {};
-  WEEK_KEYS.forEach(wk=>{
-    rota[wk] = {};
-    DAYS.forEach(d=>{
-      const x = template[wk] && template[wk][d.key]; if(!x) return;
-      rota[wk][d.key] = {lunch: x.lunch.family || "", tea: x.tea.family || "", teaAdults: x.adultsOpen ? (x.tea.adults || "") : ""};
-    });
+  const planOut = {};
+  weekDates(mondayOf(today)).concat(weekDates(predDateAdd(mondayOf(today), 7))).forEach(d=>{
+    if(d < today) return;
+    const x = planDay(d);
+    planOut[d] = {wk: isoWeek(d), lunch: x.lunch, teaAdults: x.teaAdults, teaKids: x.teaKids, suggested: [...x.auto]};
   });
   return {
-    about: "Ben's family meal rota, read-only copy. days = History: what was eaten, and planned meals for future dates (teaAdults/teaKids when adults and kids eat differently). rota = the 4-week template that repeats A→B→C→D. To change anything, send suggestions to the inbox.",
+    about: "Ben's family meal plan, read-only copy. days = History (what was eaten). plan = this week and next, by date; 'suggested' lists slots the app's predictor filled that Ben hasn't confirmed. teaAdults/teaKids differ when adults and kids eat different meals; empty means nothing planned. To change anything, send suggestions to the inbox.",
     inbox: INBOX_URL, howToSuggest: HOW_TO_SUGGEST,
-    today, thisWeek: WEEK_KEYS[currentWeekIndex()], weekStartedMonday: localDateStr(getAnchorMonday()) + " was the Monday of week A",
-    days, rota,
+    today, thisWeek: "Wk " + isoWeek(today),
+    days, plan: planOut,
     meals: allMeals().map(m=> m.name + " (" + (m.tags || []).join(", ") + ")")
   };
 }
@@ -3649,6 +3703,464 @@ function shareWrite(){
     .catch(err=>{ syncLastError = "Claude summary: " + String(err && err.message || err); syncRenderStatus(); });
 }
 
+/* ───────────────────────── Meal predictor (v2.27.0) ─────────────────────────
+   A small learned ranking model (multinomial logit / softmax regression),
+   retrained in the browser from History every time it's needed.
+
+   Training data: every logged slot before today (lunch, adults tea, kids tea).
+   For each one, the meal actually eaten is the "right answer" and every other
+   suitable meal in the bank is a "wrong answer". Each candidate meal gets a
+   feature vector (below); training finds the weights that make the eaten meal
+   score highest, by gradient ascent on the log-likelihood. Weights are pulled
+   towards sensible starting values (PRED_PRIOR) rather than zero, so a short
+   history can't produce silly weights; the more you log, the more the data wins.
+
+   Separately, it counts per weekday whether lunch gets logged and whether the
+   kids eat the same as the adults, something different, or nothing at home.
+
+   Predicting a week walks Monday → Sunday, so each day's recency and
+   "same as yesterday" features see the days already filled before it. */
+const PRED_FEATURES = [
+  "popSlot",       // log(1 + times eaten in this slot)
+  "popWeekday",    // log(1 + times eaten in this slot on this weekday)
+  "recent3",       // eaten in the 3 days before
+  "recent7",       // eaten 4–7 days before
+  "recent14",      // eaten 8–14 days before
+  "sameProtein",   // same protein as the day before
+  "sameStyle",     // same style (pasta, curry, bake…) as the day before
+  "effortFit",     // how usual this meal's effort is on this weekday
+  "proteinFit",    // how usual this meal's protein is on this weekday
+  "whoMismatch",   // adults-only meal for the kids, or kids-only meal for adults
+  "whenMismatch",  // not tagged for this slot (lunch/tea)
+  "neverEaten",    // in the bank but never logged
+  "notCooked"      // eaten out / fed elsewhere (Karen's, Takeaway…)
+];
+const PRED_PRIOR = {popSlot:0.8, popWeekday:0.8, recent3:-2.5, recent7:-1.2, recent14:-0.3,
+  sameProtein:-0.6, sameStyle:-0.8, effortFit:0.4, proteinFit:0.3, whoMismatch:-2.0, whenMismatch:-2.5,
+  neverEaten:-0.8, notCooked:-0.5};
+// Routines that genuinely repeat day after day: never "too recent".
+const PRED_ROUTINE = ["Karen's", "Nursery", "MIRA"];
+const PRED_STYLES = ["pasta","curry","bake","rice","salad","one-pot","one-tray"];
+const PRED_FIELDS = ["lunch","teaAdults","teaKids"];
+const PRED_DAY_MS = 864e5;
+
+function predDateAdd(ds, n){ const d = new Date(ds + "T00:00:00"); d.setDate(d.getDate() + n); return localDateStr(d); }
+function predWeekday(ds){ return (new Date(ds + "T00:00:00").getDay() + 6) % 7; } // Mon=0
+
+// Map logged text to a meal key: the bank's name when it matches (any case), else the text itself.
+function predIndex(){
+  const meals = allMeals();
+  const byLower = new Map(meals.map(m=> [m.name.toLowerCase(), m]));
+  return { meals, byLower, key: t=>{ const v = (t||"").trim(); if(!v) return ""; const m = byLower.get(v.toLowerCase()); return m ? m.name : v; } };
+}
+
+// Everything the model learns from: past logged days (and, for prediction, plan days too).
+function predEvents(days, idx, beforeDate){
+  const ev = [];
+  Object.keys(days).sort().forEach(d=>{
+    if(beforeDate && d >= beforeDate) return;
+    const e = days[d] || {};
+    PRED_FIELDS.forEach(f=>{ const k = idx.key(e[f]); if(k) ev.push({date:d, wd:predWeekday(d), field:f, meal:k}); });
+  });
+  return ev;
+}
+
+function predStats(events, idx){
+  const s = {slot:{}, wd:{}, any:{}, eaten:{}, tagWd:{}, tagAll:{}, wdTotal:{}, total:{}};
+  const inc = (o, k, n=1)=>{ o[k] = (o[k]||0) + n; };
+  events.forEach(e=>{
+    inc(s.slot, e.field + "|" + e.meal); inc(s.wd, e.field + "|" + e.wd + "|" + e.meal); inc(s.any, e.meal);
+    (s.eaten[e.meal] = s.eaten[e.meal] || []).push(e.date);
+    const m = idx.byLower.get(e.meal.toLowerCase());
+    if(e.field !== "lunch" && m){
+      (m.tags||[]).forEach(t=>{ inc(s.tagWd, e.wd + "|" + t); inc(s.tagAll, t); });
+      inc(s.wdTotal, e.wd); inc(s.total, "tea");
+    }
+  });
+  return s;
+}
+
+const predProtein = m=> m ? (["chicken","beef","pork","lamb","fish","veggie","egg"].find(t=> m.tags.includes(t)) || "") : "";
+const predStyle = m=> m ? (PRED_STYLES.find(t=> m.tags.includes(t)) || "") : "";
+const predEffort = m=> m ? (["quick","medium","slow"].find(t=> m.tags.includes(t)) || "") : "";
+
+// Which meals can go in a slot: tagged for it, or eaten in it before.
+function predCandidates(field, idx, stats){
+  const when = field === "lunch" ? "lunch" : "tea";
+  const out = new Set();
+  idx.meals.forEach(m=>{ if(m.tags.includes(when) && !NOT_COOKED_AT_HOME.includes(m.name)) out.add(m.name); });
+  // things logged that aren't in the bank (e.g. "Halloween Party") only count once they've come up on two different days
+  Object.keys(stats.slot).forEach(k=>{ const [f, ...rest] = k.split("|"), n = rest.join("|");
+    if(f === field && (idx.byLower.has(n.toLowerCase()) || new Set(stats.eaten[n] || []).size >= 2)) out.add(n); });
+  return [...out];
+}
+
+// ctx: {date, wd, field, eatenBefore: name -> [dates], prevTea: meal name eaten the day before}
+function predFeatures(name, ctx, idx, stats, loo){
+  const m = idx.byLower.get(name.toLowerCase());
+  const tags = m ? m.tags : [];
+  const minus = loo && loo.meal === name ? 1 : 0;
+  const nSlot = (stats.slot[ctx.field + "|" + name] || 0) - minus;
+  const nWd = (stats.wd[ctx.field + "|" + ctx.wd + "|" + name] || 0) - minus;
+  const nAny = (stats.any[name] || 0) - minus;
+  let r3 = 0, r7 = 0, r14 = 0;
+  if(!PRED_ROUTINE.includes(name)) (ctx.eatenBefore[name] || []).forEach(d=>{
+    const gap = Math.round((new Date(ctx.date + "T00:00:00") - new Date(d + "T00:00:00")) / PRED_DAY_MS);
+    if(gap >= 1 && gap <= 3) r3 = 1; else if(gap >= 4 && gap <= 7) r7 = 1; else if(gap >= 8 && gap <= 14) r14 = 1;
+  });
+  const prev = ctx.prevTea ? idx.byLower.get(ctx.prevTea.toLowerCase()) : null;
+  const fit = t=>{
+    if(!t) return 0;
+    const pw = ((stats.tagWd[ctx.wd + "|" + t] || 0) + 1) / ((stats.wdTotal[ctx.wd] || 0) + 4);
+    const pa = ((stats.tagAll[t] || 0) + 1) / ((stats.total.tea || 0) + 4);
+    return Math.max(-2, Math.min(2, Math.log(pw / pa)));
+  };
+  const who = ctx.field === "teaKids" ? (tags.includes("adults") && !tags.includes("everyone") && !tags.includes("kids") ? 1 : 0)
+            : ctx.field === "teaAdults" ? (tags.includes("kids") && !tags.includes("everyone") && !tags.includes("adults") ? 1 : 0) : 0;
+  const when = ctx.field === "lunch" ? "lunch" : "tea";
+  return [
+    Math.log(1 + Math.max(0, nSlot)), Math.log(1 + Math.max(0, nWd)),
+    r3, r7, r14,
+    prev && predProtein(m) && predProtein(m) === predProtein(prev) ? 1 : 0,
+    prev && predStyle(m) && predStyle(m) === predStyle(prev) ? 1 : 0,
+    fit(predEffort(m)), fit(predProtein(m)),
+    who, m && !tags.includes(when) && nSlot <= 0 ? 1 : 0,
+    nAny <= 0 ? 1 : 0,
+    NOT_COOKED_AT_HOME.includes(name) ? 1 : 0
+  ];
+}
+
+function predEatenMap(days, idx, uptoExclusive){
+  const out = {};
+  Object.keys(days).forEach(d=>{
+    if(uptoExclusive && d >= uptoExclusive) return;
+    const e = days[d] || {};
+    PRED_FIELDS.forEach(f=>{ const k = idx.key(e[f]); if(k) (out[k] = out[k] || []).push(d); });
+  });
+  return out;
+}
+function predPrevTea(days, idx, ds){
+  const e = days[predDateAdd(ds, -1)] || {};
+  return idx.key(e.teaAdults) || idx.key(e.teaKids) || "";
+}
+
+// Train weights. Returns {w, n} where n = number of training examples.
+function predTrain(days, idx, beforeDate){
+  const events = predEvents(days, idx, beforeDate);
+  const stats = predStats(events, idx);
+  const eaten = predEatenMap(days, idx, beforeDate);
+  const prior = PRED_FEATURES.map(f=> PRED_PRIOR[f]);
+  const w = prior.slice();
+  const cands = {}; PRED_FIELDS.forEach(f=> cands[f] = predCandidates(f, idx, stats));
+  const rows = events.map(e=>{
+    const ctx = {date:e.date, wd:e.wd, field:e.field, eatenBefore:eaten, prevTea:predPrevTea(days, idx, e.date)};
+    const list = cands[e.field];
+    return { X: list.map(n=> predFeatures(n, ctx, idx, stats, e)), y: list.indexOf(e.meal) };
+  }).filter(r=> r.y >= 0);
+  const lambda = 8, lr = 0.05, epochs = 150;
+  for(let ep = 0; ep < epochs; ep++){
+    const g = w.map((wi, j)=> -lambda * (wi - prior[j]));
+    rows.forEach(r=>{
+      const s = r.X.map(x=> x.reduce((a, xi, j)=> a + xi * w[j], 0));
+      const mx = Math.max(...s); const ex = s.map(v=> Math.exp(v - mx)); const Z = ex.reduce((a, b)=> a + b, 0);
+      for(let j = 0; j < w.length; j++){
+        let e = 0; for(let i = 0; i < ex.length; i++) e += ex[i] / Z * r.X[i][j];
+        g[j] += r.X[r.y][j] - e;
+      }
+    });
+    const n = Math.max(1, rows.length);
+    for(let j = 0; j < w.length; j++) w[j] += lr * g[j] / n * 10;
+  }
+  return {w, n: rows.length, stats, cands};
+}
+
+// Per weekday: does lunch get logged, and what do the kids have at tea?
+function predShape(days, beforeDate){
+  const wd = Array.from({length:7}, ()=> ({days:0, lunch:0, same:1, diff:0.5, none:0.5}));
+  Object.keys(days).forEach(d=>{
+    if(beforeDate && d >= beforeDate) return;
+    const e = days[d] || {}, s = wd[predWeekday(d)];
+    if(!e.teaAdults && !e.teaKids && !e.lunch) return;
+    s.days++; if(e.lunch) s.lunch++;
+    if(e.teaAdults && e.teaKids) (e.teaAdults.toLowerCase() === e.teaKids.toLowerCase() ? s.same++ : s.diff++);
+    else if(e.teaAdults) s.none++;
+  });
+  return wd.map(s=> ({lunch: (s.lunch + 0.3) / (s.days + 1) > 0.5,
+    kids: s.same >= s.diff && s.same >= s.none ? "same" : s.diff >= s.none ? "diff" : "none"}));
+}
+
+// Score every candidate for one slot, best first: [{name, p}]
+function predRank(model, idx, days, ds, field){
+  const ctx = {date:ds, wd:predWeekday(ds), field, eatenBefore:predEatenMap(days, idx, ds), prevTea:predPrevTea(days, idx, ds)};
+  const list = model.cands[field] || [];
+  const s = list.map(n=> predFeatures(n, ctx, idx, model.stats, null).reduce((a, x, j)=> a + x * model.w[j], 0));
+  const mx = Math.max(...s); const ex = s.map(v=> Math.exp(v - mx)); const Z = ex.reduce((a, b)=> a + b, 0) || 1;
+  return list.map((name, i)=> ({name, p: ex[i] / Z})).sort((a, b)=> b.p - a.p);
+}
+
+// Small seeded RNG so "Re-suggest" gives a different but repeatable week.
+function predRng(seed){ let x = (seed * 2654435761) >>> 0 || 1; return ()=>{ x ^= x << 13; x >>>= 0; x ^= x >> 17; x ^= x << 5; x >>>= 0; return x / 4294967296; }; }
+
+/* Fill the given dates. known: date -> {lunch, teaAdults, teaKids} already decided
+   (history and plan); fields set there are kept. seed 0 = most likely meal;
+   higher seeds pick among the top few by probability. Returns date -> filled day. */
+function predWeek(dates, known, seed){
+  const idx = predIndex();
+  const today = todayStr();
+  const model = predTrain(known, idx, today);
+  const shape = predShape(known, today);
+  const days = Object.assign({}, known);
+  const rnd = predRng(seed || 0);
+  const used = new Set();
+  const pick = ranked=>{
+    ranked = ranked.filter(r=> PRED_ROUTINE.includes(r.name) || !used.has(r.name.toLowerCase()));
+    if(!ranked.length) return "";
+    if(!seed) return ranked[0].name;
+    const top = ranked.slice(0, 4); const tot = top.reduce((a, r)=> a + r.p, 0); let u = rnd() * tot;
+    for(const r of top){ u -= r.p; if(u <= 0) return r.name; }
+    return top[0].name;
+  };
+  const out = {};
+  dates.slice().sort().forEach(ds=>{
+    const have = Object.assign({}, days[ds] || {});
+    const sh = shape[predWeekday(ds)];
+    const res = {};
+    if(have.teaAdults === undefined) res.teaAdults = pick(predRank(model, idx, days, ds, "teaAdults"));
+    const adults = have.teaAdults !== undefined ? have.teaAdults : res.teaAdults;
+    if(have.teaKids === undefined){
+      // eating out (Takeaway, DnD…) isn't something the kids share
+      if(sh.kids === "same" && !NOT_COOKED_AT_HOME.includes(adults)) res.teaKids = adults;
+      else if(sh.kids === "none") res.teaKids = "";
+      else res.teaKids = pick(predRank(model, idx, Object.assign({}, days, {[ds]: Object.assign({}, have, res)}), ds, "teaKids").filter(r=> r.name !== adults));
+    }
+    if(have.lunch === undefined) res.lunch = sh.lunch ? pick(predRank(model, idx, days, ds, "lunch")) : "";
+    Object.values(res).forEach(v=>{ if(v) used.add(v.toLowerCase()); });
+    out[ds] = res;
+    days[ds] = Object.assign({}, have, res);
+  });
+  return out;
+}
+
+/* ───────────────────────── Week plan (v2.27.0) ─────────────────────────
+   Replaces the A–D rota in the UI (template data is kept, just not shown).
+   mealrota_plan_v1: { "YYYY-MM-DD": {lunch, teaAdults, teaKids, auto:[fields], split} }
+   A field that's missing hasn't been planned yet. "auto" lists the fields the
+   predictor filled; picking a meal yourself takes it off that list, so
+   "Re-suggest" only ever replaces the predictor's own picks.
+   From today to the end of next week, empty fields are filled by predWeek()
+   once cloud sync has loaded (never before, so a fresh phone can't overwrite
+   the cloud). Weeks are labelled by ISO week number. */
+const PLAN_KEY = "mealrota_plan_v1";
+function loadPlan(){ try{ const o = JSON.parse(localStorage.getItem(PLAN_KEY)); if(o && typeof o === "object") return o; }catch(e){} return {}; }
+function savePlan(){ try{ lsSet(PLAN_KEY, JSON.stringify(plan)); }catch(e){} }
+let plan = loadPlan();
+let planSeed = 0, planPreview = {}, planPreviewKey = "";
+
+function mondayOf(ds){ const wd = predWeekday(ds); return predDateAdd(ds, -wd); }
+function isoWeek(ds){
+  const d = new Date(ds + "T00:00:00"); d.setDate(d.getDate() + 3 - ((d.getDay() + 6) % 7));
+  const jan4 = new Date(d.getFullYear(), 0, 4);
+  return 1 + Math.round(((d - jan4) / PRED_DAY_MS - 3 + ((jan4.getDay() + 6) % 7)) / 7);
+}
+function weekDates(mon){ return Array.from({length:7}, (_, i)=> predDateAdd(mon, i)); }
+function weekLabel(mon){
+  const a = new Date(mon + "T00:00:00"), b = new Date(predDateAdd(mon, 6) + "T00:00:00");
+  const f = (d, m)=> d.toLocaleDateString("en-GB", m ? {day:"numeric", month:"short"} : {day:"numeric"});
+  return `${f(a, a.getMonth() !== b.getMonth())}–${f(b, true)}`;
+}
+let planMonday = mondayOf(todayStr());
+
+// What the model may treat as known: history up to yesterday, plan from today
+// (minus auto picks when re-suggesting).
+function planKnown(dropAutoFrom){
+  const today = todayStr(), out = {};
+  Object.keys(history).forEach(d=>{ if(d < today) out[d] = history[d]; });
+  Object.keys(plan).forEach(d=>{
+    if(d < today) return;
+    const p = plan[d], e = {};
+    PRED_FIELDS.forEach(f=>{
+      if(p[f] === undefined) return;
+      if(dropAutoFrom && d >= dropAutoFrom.from && d <= dropAutoFrom.to && (p.auto || []).includes(f)) return;
+      e[f] = p[f];
+    });
+    // a future day logged via History (e.g. accepted from the Claude inbox) counts as planned
+    const h = history[d]; if(h) PRED_FIELDS.forEach(f=>{ if(e[f] === undefined && h[f]) e[f] = h[f]; });
+    out[d] = e;
+  });
+  Object.keys(history).forEach(d=>{ if(d >= today && !out[d]) out[d] = Object.assign({}, history[d]); });
+  return out;
+}
+function planRange(){ const t = todayStr(); const end = predDateAdd(mondayOf(t), 13); const out = []; for(let d = t; d <= end; d = predDateAdd(d, 1)) out.push(d); return out; }
+
+// Fill empty fields (or, with redo, the auto ones in [from,to]) and save.
+function planAutoFill(redo){
+  if(!syncReady) return false;
+  const known = planKnown(redo);
+  const dates = (redo ? weekDates(redo.from).filter(d=> d >= todayStr()) : planRange())
+    .filter(d=> PRED_FIELDS.some(f=> !known[d] || known[d][f] === undefined));
+  if(!dates.length) return false;
+  let filled;
+  try{ filled = predWeek(dates, known, redo ? ++planSeed : 0); }catch(e){ console.error("Predictor failed", e); return false; }
+  dates.forEach(d=>{
+    const res = filled[d] || {}; const p = plan[d] = plan[d] || {};
+    const auto = new Set(p.auto || []);
+    Object.keys(res).forEach(f=>{ p[f] = res[f]; auto.add(f); });
+    p.auto = [...auto];
+    if(res.teaAdults !== undefined || res.teaKids !== undefined){
+      const a = p.teaAdults || "", k = p.teaKids || "";
+      p.split = !!(a && k && a.toLowerCase() !== k.toLowerCase()) || (!!a && !k);
+    }
+  });
+  savePlan(); planPreviewKey = "";
+  return true;
+}
+// Before sync is ready, show (but don't save) what the predictor would pick.
+function planPreviewFor(){
+  if(syncReady) return {};
+  const key = todayStr() + "|" + Object.keys(history).length + "|" + Object.keys(plan).length;
+  if(key === planPreviewKey) return planPreview;
+  planPreviewKey = key;
+  try{ const known = planKnown(); planPreview = predWeek(planRange().filter(d=> PRED_FIELDS.some(f=> !known[d] || known[d][f] === undefined)), known, 0); }
+  catch(e){ planPreview = {}; }
+  return planPreview;
+}
+// One day as shown: {lunch, teaAdults, teaKids, auto:Set, split, past}
+function planDay(d){
+  const p = plan[d] || {}, h = history[d] || {}, past = d < todayStr();
+  const pv = planPreviewFor()[d] || {};
+  const out = {auto:new Set(p.auto || []), past};
+  PRED_FIELDS.forEach(f=>{
+    if(past && h[f] !== undefined && (h.lunch || h.teaAdults || h.teaKids)){ out[f] = h[f]; out.auto.delete(f); return; }
+    if(p[f] !== undefined) out[f] = p[f];
+    else if(h[f]) { out[f] = h[f]; }
+    else if(pv[f] !== undefined){ out[f] = pv[f]; out.auto.add(f); }
+    else out[f] = "";
+  });
+  out.split = p.split !== undefined ? !!p.split
+    : !!((out.teaAdults || out.teaKids) && (out.teaAdults || "").toLowerCase() !== (out.teaKids || "").toLowerCase());
+  return out;
+}
+function planSet(d, field, name){
+  const p = plan[d] = plan[d] || {};
+  const fields = field === "tea" ? ["teaAdults", "teaKids"] : [field];
+  fields.forEach(f=>{ p[f] = name || ""; });
+  p.auto = (p.auto || []).filter(f=> !fields.includes(f));
+  if(field === "tea") p.split = false;
+  savePlan();
+}
+function planToggleSplit(d){
+  const cur = planDay(d), p = plan[d] = plan[d] || {};
+  PRED_FIELDS.forEach(f=>{ if(p[f] === undefined) p[f] = cur[f]; });
+  if(cur.split){ p.teaKids = p.teaAdults || p.teaKids || ""; p.split = false; p.auto = (p.auto || []).filter(f=> f !== "teaKids" || p.teaKids === ""); }
+  else p.split = true;
+  savePlan();
+}
+
+// Suggestions for one slot, best first (used by the meal picker).
+let predCache = {key:"", model:null, idx:null};
+function planSuggest(d, field){
+  try{
+    const known = planKnown(), idx = predIndex();
+    const key = todayStr() + "|" + JSON.stringify(predEvents(known, idx, todayStr())).length + "|" + idx.meals.length;
+    if(predCache.key !== key) predCache = {key, model: predTrain(known, idx, todayStr()), idx};
+    const f = field === "tea" ? "teaAdults" : field;
+    const days = Object.assign({}, known); delete days[d];
+    return predRank(predCache.model, idx, days, d, f).slice(0, 6).map(r=> r.name);
+  }catch(e){ return []; }
+}
+
+function renderPlanView(){
+  const main = document.getElementById("mainGrid");
+  const today = todayStr(), thisMon = mondayOf(today);
+  const rel = Math.round((new Date(planMonday + "T00:00:00") - new Date(thisMon + "T00:00:00")) / (7 * PRED_DAY_MS));
+  const relTxt = rel === 0 ? "this week" : rel === 1 ? "next week" : rel === -1 ? "last week" : rel > 0 ? `in ${rel} weeks` : `${-rel} weeks ago`;
+  const dates = weekDates(planMonday);
+  const canRedo = dates.some(d=> d >= today) && syncReady;
+  const anyAuto = dates.some(d=> d >= today && planDay(d).auto.size);
+  main.innerHTML = `
+    <div class="plan-nav">
+      <button class="plan-arrow" id="planPrev" type="button" aria-label="Previous week">‹</button>
+      <div class="plan-wk"><div class="plan-wk-n display">Wk ${isoWeek(planMonday)}</div><div class="plan-wk-d mono">${weekLabel(planMonday)} · ${relTxt}</div></div>
+      <button class="plan-arrow" id="planNext" type="button" aria-label="Next week">›</button>
+    </div>
+    <div class="plan-tools">
+      ${rel !== 0 ? `<button class="bank-chip" id="planToday" type="button">This week</button>` : ""}
+      ${canRedo ? `<button class="bank-chip" id="planRedo" type="button">↻ Re-suggest</button>` : ""}
+      ${anyAuto ? `<button class="bank-chip" id="planKeep" type="button">✓ Keep suggestions</button>` : ""}
+    </div>
+    ${anyAuto ? `<div class="plan-hint">✦ = suggested from your history. Tap a meal to change it.</div>` : ""}
+    <div id="planDays"></div>`;
+  const wrap = document.getElementById("planDays");
+  dates.forEach(d=>{
+    const day = planDay(d), dt = new Date(d + "T00:00:00");
+    const card = document.createElement("div");
+    card.className = "day-card" + (d === today ? " plan-today" : "") + (day.past ? " plan-past" : "");
+    const pill = (field, who, label)=>{
+      const v = day[field === "tea" ? "teaAdults" : field] || "";
+      const auto = field === "tea" ? (day.auto.has("teaAdults") || day.auto.has("teaKids")) : day.auto.has(field);
+      return `<div class="meal-pill ${who}${v ? "" : " empty"}${auto && v ? " auto" : ""}" data-d="${d}" data-f="${field}">${label ? `<span class="plan-who">${label}</span>` : ""}${v ? (auto ? "✦ " : "") + escapeHtml(v) : (day.past ? "—" : "tap to set")}</div>`;
+    };
+    card.innerHTML = `
+      <div class="day-head">
+        <div class="day-name">${dt.toLocaleDateString("en-GB", {weekday:"long"})} <span class="plan-date mono">${dt.toLocaleDateString("en-GB", {day:"numeric", month:"short"})}</span></div>
+        <div class="day-head-right">${day.past ? `<span class="day-note">${history[d] ? "logged" : "not logged"}</span>` : `<button class="adults-toggle ${day.split ? "open" : ""}" data-split="${d}" title="Adults and kids eat different meals">${day.split ? "−" : "+"}</button>`}</div>
+      </div>
+      <div class="slots">
+        <div class="slot"><span class="slot-label">Lunch</span>${pill("lunch", "family")}</div>
+        <div class="slot"><span class="slot-label">Tea</span>${day.split ? pill("teaAdults", "adults", "Adults") + pill("teaKids", "family", "Kids") : pill("tea", "family")}</div>
+      </div>`;
+    wrap.appendChild(card);
+  });
+  wrap.querySelectorAll(".meal-pill").forEach(el=>{
+    el.onclick = ()=>{
+      const d = el.dataset.d, f = el.dataset.f;
+      if(d < todayStr()){ setTimeout(()=>{ historyEditDate = d; setView("history"); window.scrollTo({top:0}); }, 0); return; }
+      openPlanSheet(d, f);
+    };
+  });
+  wrap.querySelectorAll("[data-split]").forEach(b=>{ b.onclick = ()=>{ planToggleSplit(b.dataset.split); setTimeout(renderPlanView, 0); }; });
+  document.getElementById("planPrev").onclick = ()=>{ planMonday = predDateAdd(planMonday, -7); setTimeout(renderPlanView, 0); };
+  document.getElementById("planNext").onclick = ()=>{ planMonday = predDateAdd(planMonday, 7); setTimeout(renderPlanView, 0); };
+  const t = document.getElementById("planToday"); if(t) t.onclick = ()=>{ planMonday = thisMon; setTimeout(renderPlanView, 0); };
+  const r = document.getElementById("planRedo"); if(r) r.onclick = ()=>{
+    r.textContent = "Thinking…";
+    setTimeout(()=>{ planAutoFill({from: planMonday, to: predDateAdd(planMonday, 6)}); renderPlanView(); }, 30);
+  };
+  const k = document.getElementById("planKeep"); if(k) k.onclick = ()=>{
+    dates.filter(d=> d >= todayStr()).forEach(d=>{
+      const day = planDay(d), p = plan[d] = plan[d] || {};
+      PRED_FIELDS.forEach(f=>{ if(p[f] === undefined) p[f] = day[f]; });
+      p.split = day.split; p.auto = [];
+    });
+    savePlan(); setTimeout(renderPlanView, 0);
+  };
+}
+function openPlanSheet(d, field){
+  const who = field === "teaAdults" ? "adults" : "family";
+  sheetTarget = {plan:true, date:d, field, slot: field === "lunch" ? "lunch" : "tea", who};
+  sheetFilter = null;
+  const dt = new Date(d + "T00:00:00").toLocaleDateString("en-GB", {weekday:"short", day:"numeric", month:"short"});
+  document.getElementById("sheetTitle").textContent = `${dt} ${field === "lunch" ? "lunch" : field === "teaAdults" ? "tea — adults" : field === "teaKids" ? "tea — kids" : "tea — everyone"}`;
+  document.getElementById("sheetFreeText").value = "";
+  document.getElementById("sheetSaveToBank").checked = true;
+  document.getElementById("sheetFreeTextSuggestions").classList.remove("open");
+  document.getElementById("sheetFreeTextSuggestions").innerHTML = "";
+  renderChips(); renderMealList();
+  document.getElementById("sheetBackdrop").classList.add("open");
+}
+// Every meal-picker choice goes through here: rota template or week plan.
+function sheetAssign(name){
+  if(!sheetTarget) return;
+  if(sheetTarget.plan){
+    planSet(sheetTarget.date, sheetTarget.field, name);
+    closeSheet(); setTimeout(renderPlanView, 0); return;
+  }
+  const {week, day, slot, who} = sheetTarget;
+  template[week][day][slot][who] = name;
+  saveTemplate(template);
+  closeSheet(); renderAll();
+}
+
 /* ───────────────────────── View switcher ───────────────────────── */
 let currentView = 'history';
 function setView(v){
@@ -3659,7 +4171,7 @@ function setView(v){
   document.getElementById('historyView').style.display = v==='history' ? '' : 'none';
   document.getElementById('shoppingView').style.display = v==='shopping' ? '' : 'none';
   document.getElementById('ordersView').style.display = v==='orders' ? '' : 'none';
-  if(v==='rota') renderAll();
+  if(v==='rota'){ planAutoFill(); renderPlanView(); }
   if(v==='bank') renderBankView();
   if(v==='history') renderHistoryView();
   if(v==='shopping') renderShoppingView();
